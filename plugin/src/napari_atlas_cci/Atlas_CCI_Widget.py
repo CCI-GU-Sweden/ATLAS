@@ -368,6 +368,7 @@ class AtlasCCIWidget(QWidget):
             needs_reconstruction,
             prepare_pairwise_alignment,
             reconstruct_alignment,
+            remove_incomplete_duplicates,
             valid_pairwise_shift,
             valid_roi,
         )
@@ -383,6 +384,19 @@ class AtlasCCIWidget(QWidget):
 
         group = self._open_watcher_store(root_folder)
         sections = self._validate_watcher_sections(frame, group)
+        frame, duplicates = remove_incomplete_duplicates(frame, sections)
+        if duplicates:
+            labels = ", ".join(f"S{number}" for number in duplicates)
+            answer = QMessageBox.question(
+                self, "Discard incomplete duplicate alignment rows",
+                f"The watcher table contains incomplete duplicate rows for {labels}. "
+                "Discard those rows and keep the complete measurements? "
+                "The original watcher file will be preserved.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         if needs_reconstruction(frame):
             frame, gaps, gaps_without_shift = prepare_pairwise_alignment(frame)
             first_section = frame["moving_section_number"].iloc[0]
@@ -436,7 +450,6 @@ class AtlasCCIWidget(QWidget):
             if (
                 not valid_indices
                 or number not in sections
-                or number in seen
                 or z_index != sections[number]["z_index"]
             ):
                 raise ValueError("Section numbers or Z indices do not match completed stitched sections")

@@ -71,6 +71,60 @@ def valid_pairwise_shift(shift):
     )
 
 
+def remove_incomplete_duplicates(frame, sections):
+    """Identify duplicate rows that contain no pairwise measurement.
+
+    All populated fields must agree with the sole complete measurement. Return
+    a positional selection so repeated DataFrame index labels are harmless.
+    """
+    keep = np.ones(len(frame), dtype=bool)
+    repaired = []
+    numbers = frame["moving_section_number"].to_numpy()
+    duplicated = frame["moving_section_number"].duplicated(keep=False).to_numpy()
+    if not duplicated.any():
+        return frame, repaired
+    pairwise_fields = ("moving_ROI", "reference_ROI", "current_shift")
+    for number in pd.unique(numbers[duplicated]):
+        positions = np.flatnonzero(numbers == number)
+        rows = [frame.iloc[pos] for pos in positions]
+        conflict = f"Conflicting duplicate alignment rows for section {number}"
+        complete = [
+            row for row in rows
+            if valid_roi(row["moving_ROI"])
+            and valid_roi(row.get("reference_ROI"))
+            and valid_pairwise_shift(row["current_shift"])
+            and valid_down_scale(row["down_scale"])
+        ]
+        if len(complete) != 1:
+            raise ValueError(conflict)
+        winner = complete[0]
+        if {"reference_section_number", "reference_z_index"} <= set(frame.columns):
+            reference = winner["reference_section_number"]
+            reference_z = winner["reference_z_index"]
+            valid_indices = all(
+                isinstance(value, (int, float, np.integer, np.floating))
+                and not isinstance(value, (bool, np.bool_))
+                for value in (reference, reference_z)
+            )
+            if not valid_indices or reference not in sections or reference_z != sections[reference]["z_index"]:
+                raise ValueError(f"Duplicate alignment for section {number} has an invalid stitched reference")
+        for pos, row in zip(positions, rows):
+            if row is winner:
+                continue
+            if not all(_missing(row.get(column)) for column in pairwise_fields):
+                raise ValueError(conflict)
+            for column in frame.columns:
+                value = row[column]
+                if _missing(value):
+                    continue
+                other = winner[column]
+                if _missing(other) or not np.array_equal(value, other):
+                    raise ValueError(conflict)
+            keep[pos] = False
+        repaired.append(number)
+    return frame.iloc[keep].copy(), repaired
+
+
 def valid_down_scale(scale):
     return (
         isinstance(scale, (int, float, np.integer, np.floating))

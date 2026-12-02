@@ -177,6 +177,75 @@ def test_watcher_reconstructs_pairwise_alignment_after_consent(widget, tmp_path,
     assert source.read_bytes() == original
 
 
+@pytest.mark.parametrize("accept", [True, False])
+def test_watcher_incomplete_duplicate_requires_consent(widget, tmp_path, monkeypatch, accept):
+    import pandas as pd
+    from atlas.alignment import ROI
+    from qtpy.QtWidgets import QMessageBox
+
+    w, _ = widget
+    group = make_store(tmp_path)
+    group["sections"]["S_9"].attrs["status"] = "complete"
+    roi = ROI(0, 2, 0, 1)
+    frame = pd.DataFrame({
+        "store_path": ["old"] * 3, "moving_section_number": [4, 9, 9],
+        "reference_section_number": [4, 4, 4], "moving_z_index": [0, 1, 1],
+        "reference_z_index": [0, 0, 0], "moving_ROI": [roi, roi, None],
+        "reference_ROI": [roi, roi, None], "cumulative_ROI": [roi, roi, None],
+        "cumulative_shift": [np.zeros(2), np.ones(2), None],
+        "current_shift": [np.zeros(2), np.ones(2), None], "down_scale": [1, 1, 1],
+    }, index=[0, 0, 0])
+    source = tmp_path / "z_alignment_results.pkl"
+    target = tmp_path / "alignment_results" / "z_alignment_results.pkl"
+    frame.to_pickle(source)
+    original = source.read_bytes()
+    messages = []
+    def answer(*args):
+        messages.append(args[2])
+        return QMessageBox.StandardButton.Yes if accept else QMessageBox.StandardButton.No
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    w._import_watcher_alignment(tmp_path, source, target)
+    assert "S9" in messages[0]
+    assert target.exists() == accept
+    if accept:
+        assert pd.read_pickle(target).moving_section_number.tolist() == [4, 9]
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("field,value", [
+    ("down_scale", 2), ("reference_z_index", 1),
+    ("current_shift", np.array([3., 4.])), ("cumulative_shift", np.array([9., 9.])),
+])
+def test_watcher_rejects_conflicting_duplicates(widget, tmp_path, monkeypatch, field, value):
+    import pandas as pd
+    from atlas.alignment import ROI
+    from qtpy.QtWidgets import QMessageBox
+
+    w, _ = widget
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: pytest.fail("Unexpected repair prompt"))
+    group = make_store(tmp_path)
+    group["sections"]["S_9"].attrs["status"] = "complete"
+    roi = ROI(0, 2, 0, 1)
+    rows = [dict(store_path="old", moving_section_number=4, moving_z_index=0,
+                 reference_section_number=4, reference_z_index=0, moving_ROI=roi,
+                 reference_ROI=roi, cumulative_ROI=roi, cumulative_shift=np.zeros(2),
+                 current_shift=np.zeros(2), down_scale=1),
+            dict(store_path="old", moving_section_number=9, moving_z_index=1,
+                 reference_section_number=4, reference_z_index=0, moving_ROI=roi,
+                 reference_ROI=roi, cumulative_ROI=roi, cumulative_shift=np.ones(2),
+                 current_shift=np.ones(2), down_scale=1)]
+    incomplete = dict(rows[1], moving_ROI=None, reference_ROI=None,
+                      current_shift=None, cumulative_ROI=None, cumulative_shift=None)
+    incomplete[field] = value
+    rows.append(incomplete)
+    source = tmp_path / "z_alignment_results.pkl"
+    target = tmp_path / "alignment_results" / "z_alignment_results.pkl"
+    pd.DataFrame(rows).to_pickle(source)
+    with pytest.raises(ValueError, match="Conflicting duplicate alignment rows for section 9"):
+        w._import_watcher_alignment(tmp_path, source, target)
+    assert not target.exists()
+
+
 def test_watcher_rejects_disconnected_pairwise_alignment(widget, tmp_path, monkeypatch):
     import pandas as pd
     from qtpy.QtWidgets import QMessageBox
