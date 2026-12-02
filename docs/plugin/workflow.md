@@ -26,6 +26,13 @@ alignment table. **Render and Preview** uses the saved shifts. Otherwise, use
 **Initial Z Alignment** to calculate shifts from the completed sections and
 make a preview in the selected folder.
 
+When a watcher table contains pairwise shifts but no cumulative alignment, the
+plugin offers to reconstruct it in section-number order using the first section
+as reference. The original watcher table is preserved. If section numbers have
+gaps, the confirmation identifies them: where no pairwise shift exists across a
+gap, the plugin uses zero additional shift and that alignment must be checked
+in the preview.
+
 ## Review and correct alignment
 
 Set the axial pixel size and unit before alignment. Initial alignment uses

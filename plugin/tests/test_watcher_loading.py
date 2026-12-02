@@ -146,6 +146,114 @@ def test_watcher_invalid_import_keeps_sections_accessible(widget, tmp_path, monk
     assert not (tmp_path / "alignment_results" / "z_alignment_results.pkl").exists()
 
 
+def test_watcher_reconstructs_pairwise_alignment_after_consent(widget, tmp_path, monkeypatch):
+    import pandas as pd
+    from atlas.alignment import ROI
+    from qtpy.QtWidgets import QMessageBox
+
+    w, _ = widget
+    group = make_store(tmp_path)
+    group["sections"]["S_9"].attrs["status"] = "complete"
+    frame = pd.DataFrame({
+        "store_path": ["old", "old"], "moving_section_number": [9, 4],
+        "reference_section_number": [4, 4], "moving_z_index": [1, 0],
+        "moving_ROI": [ROI(0, 2, 0, 1), None], "reference_ROI": [ROI(0, 2, 0, 1), None],
+        "cumulative_ROI": [None, None], "cumulative_shift": [None, None],
+        "current_shift": [np.array([2., -1.]), np.zeros(2)], "down_scale": [1, 1],
+    })
+    source = tmp_path / "z_alignment_results.pkl"
+    target = tmp_path / "alignment_results" / "z_alignment_results.pkl"
+    frame.to_pickle(source)
+    original = source.read_bytes()
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No)
+    w._import_watcher_alignment(tmp_path, source, target)
+    assert not target.exists()
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    w._import_watcher_alignment(tmp_path, source, target)
+    result = pd.read_pickle(target)
+    assert result.moving_section_number.tolist() == [4, 9]
+    np.testing.assert_array_equal(result.loc[1, "cumulative_shift"], [2, -1])
+    assert result.loc[1, "cumulative_ROI"] == ROI(-1, 1, 2, 3)
+    assert source.read_bytes() == original
+
+
+def test_watcher_rejects_disconnected_pairwise_alignment(widget, tmp_path, monkeypatch):
+    import pandas as pd
+    from qtpy.QtWidgets import QMessageBox
+
+    w, _ = widget
+    group = make_store(tmp_path)
+    group["sections"]["S_9"].attrs["status"] = "complete"
+    frame = pd.DataFrame({
+        "store_path": ["old", "old"], "moving_section_number": [4, 9],
+        "reference_section_number": [4, 7], "moving_z_index": [0, 1],
+        "moving_ROI": [None, None], "cumulative_ROI": [None, None],
+        "current_shift": [np.zeros(2), None], "down_scale": [1, 1],
+    })
+    source = tmp_path / "z_alignment_results.pkl"
+    target = tmp_path / "alignment_results" / "z_alignment_results.pkl"
+    frame.to_pickle(source)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    with pytest.raises(ValueError, match="disconnected"):
+        w._import_watcher_alignment(tmp_path, source, target)
+    assert not target.exists()
+
+
+def test_watcher_rejects_partially_populated_cumulative_alignment(widget, tmp_path):
+    import pandas as pd
+    from atlas.alignment import ROI
+
+    w, _ = widget
+    group = make_store(tmp_path)
+    group["sections"]["S_9"].attrs["status"] = "complete"
+    roi = ROI(0, 2, 0, 1)
+    frame = pd.DataFrame({
+        "store_path": ["old", "old"],
+        "moving_section_number": [4, 9],
+        "reference_section_number": [4, 4],
+        "moving_z_index": [0, 1],
+        "moving_ROI": [roi, roi],
+        "cumulative_ROI": [roi, None],
+        "cumulative_shift": [np.zeros(2), None],
+        "current_shift": [np.zeros(2), np.ones(2)],
+        "down_scale": [1, 1],
+    })
+    source = tmp_path / "z_alignment_results.pkl"
+    target = tmp_path / "alignment_results" / "z_alignment_results.pkl"
+    frame.to_pickle(source)
+
+    with pytest.raises(ValueError, match="partially populated cumulative alignment"):
+        w._import_watcher_alignment(tmp_path, source, target)
+    assert not target.exists()
+
+
+def test_watcher_gap_uses_zero_additional_shift_with_warning(widget, tmp_path, monkeypatch):
+    import pandas as pd
+    from qtpy.QtWidgets import QMessageBox
+
+    w, _ = widget
+    group = make_store(tmp_path)
+    group["sections"]["S_9"].attrs["status"] = "complete"
+    frame = pd.DataFrame({
+        "store_path": ["old", "old"], "moving_section_number": [4, 9],
+        "reference_section_number": [4, None], "moving_z_index": [0, 1],
+        "moving_ROI": [None, None], "cumulative_ROI": [None, None],
+        "current_shift": [np.zeros(2), None], "down_scale": [1, 1],
+    })
+    source = tmp_path / "z_alignment_results.pkl"
+    target = tmp_path / "alignment_results" / "z_alignment_results.pkl"
+    frame.to_pickle(source)
+    messages = []
+    def accept(*args):
+        messages.append(args[2])
+        return QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QMessageBox, "question", accept)
+    w._import_watcher_alignment(tmp_path, source, target)
+    result = pd.read_pickle(target)
+    np.testing.assert_array_equal(result.loc[1, "cumulative_shift"], [0, 0])
+    assert "S_4 to S_9" in messages[0] and "unverified" in messages[0]
+
+
 @pytest.mark.parametrize("watcher", [True, False])
 def test_preview_renders_saved_alignment_then_opens_existing(widget, tmp_path, monkeypatch, watcher):
     from concurrent.futures import Future

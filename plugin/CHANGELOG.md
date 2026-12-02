@@ -4,6 +4,12 @@ Notable changes are recorded here. Entries for version 1.1.9 and earlier were
 reconstructed from Git history and summarize the main changes rather than
 every fix. Dates are the dates recorded on the Git tags.
 
+## 1.2.1rc1
+
+- Import pairwise alignment from newer ATLAS file watcher outputs and calculate
+  the missing cumulative alignment after confirmation. The importer warns
+  when gaps have no measured shift.
+
 ## 1.2.0
 
 - Require WebKnossos 5.1 or later within the 5.x series to support current
