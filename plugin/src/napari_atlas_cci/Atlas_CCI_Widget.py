@@ -364,7 +364,13 @@ class AtlasCCIWidget(QWidget):
             show_error(f"Could not import watcher alignment results: {exc}")
 
     def _import_watcher_alignment(self, root_folder: Path, source: Path, target: Path) -> None:
-        from atlas.alignment.utils import ROI
+        from ._watcher_alignment import (
+            needs_reconstruction,
+            prepare_pairwise_alignment,
+            reconstruct_alignment,
+            valid_pairwise_shift,
+            valid_roi,
+        )
 
         frame = pd.read_pickle(source)
         required = {"store_path", "moving_section_number", "moving_z_index",
@@ -374,39 +380,26 @@ class AtlasCCIWidget(QWidget):
         missing = required - set(frame.columns)
         if missing:
             raise ValueError(f"Missing alignment columns: {sorted(missing)}")
+
         group = self._open_watcher_store(root_folder)
-        expected = {}
-        for key in group["sections"]:
-            attrs = group["sections"][key].attrs
-            if attrs.get("status") == "complete":
-                number = int(attrs["atlas_section_number"])
-                if number in expected:
-                    raise ValueError("Duplicate completed section in stitched store")
-                expected[number] = attrs["z_index"]
-        seen = set()
+        sections = self._validate_watcher_sections(frame, group)
+        if needs_reconstruction(frame):
+            frame, gaps, gaps_without_shift = prepare_pairwise_alignment(frame)
+            first_section = frame["moving_section_number"].iloc[0]
+            if not self._confirm_watcher_reconstruction(first_section, gaps, gaps_without_shift):
+                return
+            frame = reconstruct_alignment(frame, sections, group["images"], gaps)
+
         for _, row in frame.iterrows():
-            number, z_index = row["moving_section_number"], row["moving_z_index"]
-            if (isinstance(number, (bool, np.bool_)) or not isinstance(number, (int, np.integer))
-                    or isinstance(z_index, (bool, np.bool_)) or not isinstance(z_index, (int, np.integer))
-                    or number not in expected or number in seen or z_index != expected[number]):
-                raise ValueError("Section numbers or Z indices do not match completed stitched sections")
-            seen.add(number)
-            if not isinstance(row["moving_ROI"], ROI) or not isinstance(row["cumulative_ROI"], ROI):
+            number = row["moving_section_number"]
+            if not all(map(valid_roi, (row["moving_ROI"], row["cumulative_ROI"]))):
                 raise ValueError(f"Missing or invalid ROI for section {number}")
-            for roi in (row["moving_ROI"], row["cumulative_ROI"]):
-                if (any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in roi)
-                        or roi.x1 <= roi.x0 or roi.y1 <= roi.y0):
-                    raise ValueError(f"Invalid ROI bounds for section {number}")
-            shift = row["current_shift"]
-            if (not isinstance(shift, np.ndarray) or shift.shape != (2,)
-                    or shift.dtype.kind not in "iuf" or not np.isfinite(shift).all()):
+            if not valid_pairwise_shift(row["current_shift"]):
                 raise ValueError(f"Invalid pairwise shift for section {number}")
             scale = row["down_scale"]
             if (not isinstance(scale, (int, float, np.integer, np.floating))
                     or not np.isfinite(scale) or scale < 1 or int(scale) != scale):
                 raise ValueError(f"Invalid down_scale for section {number}")
-        if seen != set(expected):
-            raise ValueError("Alignment table does not cover every completed stitched section")
         # Correction uses the preview's zero-based plane numbers as row labels.
         frame = frame.reset_index(drop=True)
         frame["store_path"] = str((root_folder / "stitched_sections.zarr").resolve())
@@ -421,6 +414,59 @@ class AtlasCCIWidget(QWidget):
                 return
         finally:
             os.unlink(temp_name)
+
+    @staticmethod
+    def _validate_watcher_sections(frame, group):
+        sections = {}
+        for key in group["sections"]:
+            record = group["sections"][key].attrs
+            if record.get("status") != "complete":
+                continue
+            number = int(record["atlas_section_number"])
+            if number in sections:
+                raise ValueError("Duplicate completed section in stitched store")
+            sections[number] = {"z_index": record["z_index"], "shape_yx": record.get("shape_yx")}
+
+        seen = set()
+        for number, z_index in zip(frame["moving_section_number"], frame["moving_z_index"]):
+            valid_indices = all(
+                isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+                for value in (number, z_index)
+            )
+            if (
+                not valid_indices
+                or number not in sections
+                or number in seen
+                or z_index != sections[number]["z_index"]
+            ):
+                raise ValueError("Section numbers or Z indices do not match completed stitched sections")
+            seen.add(number)
+        if seen != set(sections):
+            raise ValueError("Alignment table does not cover every completed stitched section")
+        return sections
+
+    def _confirm_watcher_reconstruction(self, first_section, gaps, gaps_without_shift):
+        message = (
+            "The watcher saved pairwise alignment only. "
+            f"The plugin will use S_{first_section} as the fixed reference and "
+            "calculate cumulative shifts and ROIs. The original watcher file will be preserved."
+        )
+        if gaps:
+            gap_labels = ", ".join(f"S_{start} to S_{end}" for start, end in gaps)
+            message += f"\n\nGaps in section numbers ({gap_labels})."
+        if gaps_without_shift:
+            unmeasured = ", ".join(f"S_{start} to S_{end}" for start, end in gaps_without_shift)
+            message += (
+                f"\n\nNo pairwise alignment across {unmeasured}. "
+                "The plugin will use zero additional shift across these gaps. "
+                "That alignment is unverified."
+            )
+        answer = QMessageBox.question(
+            self, "Complete watcher alignment", message + "\n\nContinue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     @staticmethod
     def _open_watcher_store(root_folder: Path):
