@@ -4,6 +4,12 @@ Notable changes are recorded here. Entries for version 1.1.9 and earlier were
 reconstructed from Git history and summarize the main changes rather than
 every fix. Dates are the dates recorded on the Git tags.
 
+## 1.2.1rc2
+
+- Offer to discard incomplete duplicate rows when importing watcher alignment
+  if there is exactly one complete row and the others have no conflicting values.
+  Preserve the original watcher table.
+
 ## 1.2.1rc1
 
 - Import pairwise alignment from newer ATLAS file watcher outputs and calculate
