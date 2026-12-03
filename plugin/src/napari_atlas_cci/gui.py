@@ -1,13 +1,16 @@
+from concurrent.futures import Future
+import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
-from qtpy.QtCore import Qt, QUrl, Signal
+from qtpy.QtCore import Qt, QTimer, QUrl, Signal
 from qtpy.QtGui import QDesktopServices
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -24,6 +27,7 @@ from qtpy.QtGui import QIntValidator
 from qtpy.QtGui import QDoubleValidator
 from napari.utils.notifications import show_error
 from ._settings import PluginSettings
+from ._webknossos_download import DownloadFormat, output_filename
 
 
 def safe_dataset_name(name: str) -> str:
@@ -95,15 +99,14 @@ class OptionsDialog(QDialog):
         self.form_layout.addRow("Upper percentile:", self.percentile_high_input)
 
         self.compression_enabled_input = QCheckBox()
-        self.compression_enabled_input.setToolTip("Enable ZSTD compression for CZI output.")
+        self.compression_enabled_input.setToolTip("Enable Zstandard compression for local CZI exports.")
         self.compression_enabled_input.setChecked(True)
-        self.compression_enabled_input.toggled.connect(
-            self._update_compression_level_enabled
-        )
-        self.form_layout.addRow("Use CZI compression:", self.compression_enabled_input)
+        self.form_layout.addRow("Compress local CZI exports:", self.compression_enabled_input)
 
         self.compression_level_input = QLineEdit(str(3))
-        self.compression_level_input.setToolTip("Compression level for CZI output as ZSTD compression.")
+        self.compression_level_input.setToolTip(
+            "Compression level for WebKnossos downloads and compressed local CZI exports."
+        )
         self.compression_level_input.setValidator(QIntValidator(0, 22))
         self.form_layout.addRow("ZSTD compression level:", self.compression_level_input)
 
@@ -146,9 +149,6 @@ class OptionsDialog(QDialog):
         self.compression_level_input.setText(str(values.get("compression_level", 3)))
         self.percentile_low_input.setText(str(values.get("percentile_low", 1.0)))
         self.percentile_high_input.setText(str(values.get("percentile_high", 99.95)))
-        self._update_compression_level_enabled(
-            self.compression_enabled_input.isChecked()
-        )
 
     def _accept_options(self) -> None:
         try:
@@ -159,9 +159,6 @@ class OptionsDialog(QDialog):
             return
         self.options_applied.emit(values)
         self.accept()
-
-    def _update_compression_level_enabled(self, enabled: bool) -> None:
-        self.compression_level_input.setEnabled(enabled)
 
 
 class UploadDataDialog(QDialog):
@@ -259,8 +256,21 @@ class DownloadDataDialog(QDialog):
     download_requested = Signal(dict)
     _open_webknossos_token_page = UploadDataDialog._open_webknossos_token_page
 
-    def __init__(self, parent=None, location: Path | None = None):
+    def __init__(
+        self,
+        parent=None,
+        location: Path | None = None,
+        *,
+        submit_lookup: Callable[[str, str], Future[str]],
+    ):
         super().__init__(parent)
+        self._submit_lookup = submit_lookup
+        self._lookup_future: Future[str] | None = None
+        self._suggested_name: str | None = None
+        self._lookup_timer = QTimer(self)
+        self._lookup_timer.setInterval(100)
+        self._lookup_timer.timeout.connect(self._poll_lookup)
+        self.finished.connect(self._stop_lookup)
         self.setWindowTitle("Download from webknossos")
         layout = QVBoxLayout(self)
         self.token_button = QPushButton("Open WebKnossos token page")
@@ -274,9 +284,33 @@ class DownloadDataDialog(QDialog):
         self.dataset_id_input.setToolTip(
             "ID or full URL of the fine-aligned dataset."
         )
-        form.addRow("Dataset ID or URL:", self.dataset_id_input)
-        self.output_name_input = QLineEdit("downloaded_volume.czi")
-        form.addRow("Output filename:", self.output_name_input)
+        dataset_row = QHBoxLayout()
+        dataset_row.addWidget(self.dataset_id_input)
+        self.lookup_button = QPushButton("Look up dataset name")
+        self.lookup_button.clicked.connect(self._look_up_name)
+        dataset_row.addWidget(self.lookup_button)
+        form.addRow("Dataset ID or URL:", dataset_row)
+        self.wkn_token_input.textChanged.connect(self._clear_suggested_name)
+        self.dataset_id_input.textChanged.connect(self._clear_suggested_name)
+
+        self.output_format_input = QComboBox()
+        self.output_format_input.addItem("CZI", DownloadFormat.CZI)
+        self.output_format_input.addItem("OME-Zarr", DownloadFormat.OME_ZARR)
+        form.addRow("Output format:", self.output_format_input)
+        self.output_name_input = QLineEdit()
+        self.output_name_input.setPlaceholderText("Look up the dataset name or enter your own")
+        name_row = QHBoxLayout()
+        name_row.addWidget(self.output_name_input)
+        self.output_extension = QLabel(DownloadFormat.CZI.value)
+        self.output_format_input.currentIndexChanged.connect(self._update_output_format)
+        name_row.addWidget(self.output_extension)
+        form.addRow("Output name:", name_row)
+        self.crop_xy_checkbox = QCheckBox("Trim zero-valued XY borders")
+        self.crop_xy_checkbox.setChecked(True)
+        self.crop_xy_checkbox.setToolTip(
+            "Apply the same XY crop to all planes and channels. CZI only."
+        )
+        form.addRow("", self.crop_xy_checkbox)
         self.location_input = QLineEdit(str(location or Path.cwd()))
         row = QHBoxLayout()
         row.addWidget(self.location_input)
@@ -286,7 +320,7 @@ class DownloadDataDialog(QDialog):
         form.addRow("Save in:", row)
         layout.addLayout(form)
         info = QLabel(
-            "Downloads the full-resolution color layer. Uses CZI compression from Options."
+            "Downloads the full-resolution color layer with lossless Zstandard compression."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -299,58 +333,110 @@ class DownloadDataDialog(QDialog):
             | QDialogButtonBox.StandardButton.Cancel
         )
         self.button_box.accepted.connect(self._request_download)
-        self.button_box.button(QDialogButtonBox.StandardButton.Ok).setText("Download")
-        self.button_box.button(QDialogButtonBox.StandardButton.Ok).setText("Download")
+        self.download_button = self.button_box.button(QDialogButtonBox.StandardButton.Ok)
+        self.download_button.setText("Download")
         self.button_box.rejected.connect(self.reject)
         layout.addWidget(self.button_box)
 
     def _browse_location(self):
         folder = QFileDialog.getExistingDirectory(
-            self, "Save downloaded CZI in", self.location_input.text()
+            self, "Save WebKnossos download in", self.location_input.text()
         )
         if folder:
             self.location_input.setText(folder)
 
-    def values(self):
+    def _update_output_format(self):
+        file_format = self.output_format_input.currentData()
+        self.output_extension.setText(file_format.value)
+        self.crop_xy_checkbox.setEnabled(file_format is DownloadFormat.CZI)
+
+    def _credentials(self):
         token = self.wkn_token_input.text().strip()
         dataset_id = self.dataset_id_input.text().strip()
-        name = self.output_name_input.text().strip()
-        location = Path(self.location_input.text().strip()).expanduser()
         if not token or not dataset_id:
             raise ValueError(
                 "Please provide a WebKnossos token and dataset ID or URL."
             )
-        if (
-            not name
-            or any(character in name for character in '<>:"/\\|?*')
-            or name in (".", "..")
-        ):
-            raise ValueError(
-                "Provide a filename without directory separators or special characters."
-            )
-        if not Path(name).suffix:
-            name += ".czi"
-        if Path(name).suffix.lower() != ".czi" or not Path(name).stem:
-            raise ValueError("The output filename must end in .czi.")
-        if not self.location_input.text().strip() or not location.is_dir():
+        return token, dataset_id
+
+    def values(self):
+        token, dataset_id = self._credentials()
+        file_format = self.output_format_input.currentData()
+        name = output_filename(self.output_name_input.text(), file_format)
+        folder = self.location_input.text().strip()
+        location = Path(folder).expanduser()
+        if not folder or not location.is_dir():
             raise ValueError("Choose an existing output folder.")
         path = location / name
-        if path.exists():
-            raise ValueError(
-                "The output file already exists. Choose a different filename."
-            )
+        if os.path.lexists(path):
+            raise ValueError("The output already exists. Choose a different name.")
         return {
             "wkn_token": token,
             "dataset_id": dataset_id,
             "output_path": path,
+            "output_format": file_format,
+            "crop_xy": file_format is DownloadFormat.CZI and self.crop_xy_checkbox.isChecked(),
         }
 
+    def _show_validation_error(self, message):
+        self.validation_error.setText(message)
+        self.validation_error.show()
+
+    def _clear_suggested_name(self):
+        if self.output_name_input.text() == self._suggested_name:
+            self.output_name_input.clear()
+        self._suggested_name = None
+
+    def _look_up_name(self):
+        if self._lookup_future is not None:
+            return
+        try:
+            token, dataset_id = self._credentials()
+        except ValueError as exc:
+            self._show_validation_error(str(exc))
+            return
+        self.validation_error.hide()
+        self._lookup_future = self._submit_lookup(token, dataset_id)
+        for field in (self.wkn_token_input, self.dataset_id_input, self.output_name_input):
+            field.setReadOnly(True)
+        self.lookup_button.setEnabled(False)
+        self.lookup_button.setText("Looking up dataset name…")
+        self.download_button.setEnabled(False)
+        self._lookup_timer.start()
+
+    def _poll_lookup(self):
+        future = self._lookup_future
+        if future is None or not future.done():
+            return
+        self._stop_lookup()
+        try:
+            self._suggested_name = future.result()
+        except Exception as exc:
+            self._show_validation_error(f"Could not look up the WebKnossos dataset: {exc}")
+        else:
+            self.output_name_input.setText(self._suggested_name)
+            self.output_name_input.setFocus()
+            self.output_name_input.selectAll()
+
+    def _stop_lookup(self):
+        self._lookup_timer.stop()
+        if self._lookup_future is not None:
+            self._lookup_future.cancel()
+            self._lookup_future = None
+        for field in (self.wkn_token_input, self.dataset_id_input, self.output_name_input):
+            field.setReadOnly(False)
+        self.lookup_button.setEnabled(True)
+        self.lookup_button.setText("Look up dataset name")
+        self.download_button.setEnabled(True)
+
     def _request_download(self):
+        if not self.output_name_input.text().strip():
+            self._look_up_name()
+            return
         try:
             values = self.values()
         except ValueError as exc:
-            self.validation_error.setText(str(exc))
-            self.validation_error.show()
+            self._show_validation_error(str(exc))
             return
         self.download_requested.emit(values)
         self.accept()

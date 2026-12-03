@@ -38,6 +38,11 @@ from .gui import (
     safe_dataset_name,
 )
 from ._settings import PluginSettings, load_settings, save_settings
+from ._webknossos_download import (
+    DownloadFormat,
+    download_webknossos,
+    lookup_dataset_name,
+)
 
 from atlas.io import extract_s_number
 
@@ -275,7 +280,7 @@ class AtlasCCIWidget(QWidget):
         self.main_layout.addWidget(self.export_widget)
 
         self.download_wkn_button = QPushButton("Download from webknossos...")
-        self.download_wkn_button.setToolTip("Download a fine-aligned WebKnossos dataset as a tiled CZI.")
+        self.download_wkn_button.setToolTip("Download a fine-aligned WebKnossos dataset as CZI or OME-Zarr.")
         self.download_wkn_button.clicked.connect(self.download_from_webknossos)
         self.main_layout.addWidget(self.download_wkn_button)
 
@@ -2449,7 +2454,13 @@ class AtlasCCIWidget(QWidget):
         if self._is_export_running() or self._is_zalign_running():
             show_error("Wait for the current processing task to finish.")
             return
-        dialog = DownloadDataDialog(self, location=Path(self.main_directory))
+        dialog = DownloadDataDialog(
+            self,
+            location=Path(self.main_directory),
+            submit_lookup=lambda token, reference: self._export_executor.submit(
+                lookup_dataset_name, token, reference
+            ),
+        )
         dialog.download_requested.connect(self._download_from_webknossos)
         self._exec_dialog(dialog)
 
@@ -2463,7 +2474,9 @@ class AtlasCCIWidget(QWidget):
             values["wkn_token"],
             values["dataset_id"],
             Path(values["output_path"]),
-            self._czi_compression_options(),
+            values["output_format"],
+            self.settings.compression_level,
+            values["crop_xy"],
         )
         self._set_export_buttons_busy()
 
@@ -2472,90 +2485,24 @@ class AtlasCCIWidget(QWidget):
         token: str,
         dataset_id: str,
         output_path: Path,
-        compression_options: str | None,
+        file_format: DownloadFormat,
+        compression_level: int,
+        crop_xy: bool = True,
     ) -> tuple[bool, str, Path | None]:
-        from ._czi import write_czi_volume
-        from urllib.parse import urlsplit
         import time
-        import webknossos as wk
 
         total_start = time.perf_counter()
         try:
-            if output_path.exists():
-                raise FileExistsError(f"Output already exists: {output_path}")
-            if not token.strip() or not dataset_id.strip():
-                raise ValueError(
-                    "Provide a WebKnossos token and dataset ID or URL."
-                )
-            dataset_id = dataset_id.strip()
-            url = urlsplit(dataset_id)
-            is_url = bool(url.scheme)
-            if is_url and (
-                url.scheme not in ("https", "http") or not url.netloc
-            ):
-                raise ValueError(
-                    "Provide a dataset ID or an HTTP(S) dataset URL."
-                )
-            server = (
-                f"{url.scheme}://{url.netloc}"
-                if is_url
-                else "https://webknossos.org"
+            download_webknossos(
+                token, dataset_id, output_path, file_format, compression_level,
+                crop_xy=crop_xy,
             )
-            with wk.webknossos_context(token=token, url=server):
-                kwargs = (
-                    {"dataset_name_or_url": dataset_id}
-                    if is_url
-                    else {"dataset_id": dataset_id}
-                )
-                dataset = wk.Dataset.open_remote(**kwargs, read_only=True)
-                if "color" not in dataset.layers:
-                    raise ValueError(
-                        f"Dataset has no color layer. Available layers: {list(dataset.layers)}"
-                    )
-                layer = dataset.get_layer("color")
-                mag = layer.get_mag(wk.Mag(1))
-                print(
-                    f"Downloading {dataset.name} from bounding box {mag.bounding_box} to {output_path}"
-                )
-                with mag.get_buffered_slice_reader(
-                    buffer_size=1, dimension="z"
-                ) as reader:
-
-                    def planes():
-                        for z, data_cxy in enumerate(reader):
-                            if data_cxy.ndim != 3:
-                                raise ValueError(
-                                    f"Expected CXY slices, got shape {data_cxy.shape}."
-                                )
-                            for channel in range(data_cxy.shape[0]):
-                                yield z, channel, data_cxy[channel].T
-                            del data_cxy
-
-                    write_czi_volume(
-                        output_path,
-                        planes(),
-                        tuple(float(v) * 1e-9 for v in dataset.voxel_size),
-                        compression_options,
-                        {
-                            c: (
-                                "color"
-                                if layer.num_channels == 1
-                                else f"color {c}"
-                            )
-                            for c in range(layer.num_channels)
-                        },
-                        document_name=dataset.name,
-                    )
-            print(
-                f"WebKnossos total download/CZI time: {time.perf_counter() - total_start:.2f}s"
-            )
-            return True, "WebKnossos download complete.", output_path
         except Exception as exc:
-            return (
-                False,
-                f"Failed to download WebKnossos dataset as CZI: {exc}",
-                None,
-            )
+            return False, f"Failed to download WebKnossos dataset: {exc}", None
+        print(
+            f"WebKnossos total download time: {time.perf_counter() - total_start:.2f}s"
+        )
+        return True, "WebKnossos download complete.", output_path
 
     def upload_to_webknossos(self) -> None:
         if self._is_export_running():
