@@ -41,6 +41,8 @@ def write_czi_volume(
     channel_names,
     document_name=None,
     exist_ok=False,
+    *,
+    log_channels=True,
 ):
     """Consume (Z, channel, YX plane) tuples without materializing the volume."""
     from pylibCZIrw import czi
@@ -53,7 +55,8 @@ def write_czi_volume(
             write_czi_plane(writer, image_yx, z, channel)
             del image_yx  # Release this view before requesting the next plane.
             count += 1
-            print(f"CZI wrote Z={z}, C={channel}")
+            if log_channels:
+                print(f"CZI wrote Z={z}, C={channel}")
         if not count:
             raise ValueError("The dataset has no image planes to export.")
         writer.write_metadata(

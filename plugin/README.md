@@ -385,20 +385,21 @@ plugin preferences.
 
 After fine alignment in WebKnossos, use **Download from webknossos...** at the
 bottom of the plugin. Enter your token, the new aligned dataset's ID or full
-dataset URL, an output filename, and the destination folder (defaults to the
-current project). No local aligned output is required to use this button.
+dataset URL, and choose **CZI** or **OME-Zarr**. Use **Look up dataset name** to
+fill the editable output name with the remote dataset's name. You can also
+enter your own name. The destination folder defaults to the current project.
 
-The download reads the full-resolution `color` layer one Z plane at a time and
-writes that plane as CZI tiles of at most 1024 × 1024 pixels. All channels are
-preserved, XY axes are converted to CZI order, and voxel sizes are copied from
-the remote dataset. Source bounding-box offsets are rebased to CZI coordinates
-starting at zero. CZI compression follows **Options...** at download start.
-An existing destination file is never overwritten; choose a new filename.
-If a transfer fails after writing starts, a partial CZI may remain at that path.
+Both formats preserve the full-resolution `color` pixels, channels, and voxel
+sizes. The CZI is written one Z plane at a time as tiles. The OME-Zarr is a
+directory containing a chunked full-resolution array and smaller XY levels
+for viewing. Both formats rebase the source bounding box to start at zero and
+use lossless Zstandard at the compression level in **Options...**.
 
-Downloads run in a background worker, with an activity indicator and
-completion or error notifications. Tokens are used for the request and are not
-saved in preferences.
+The download runs in the background and writes a temporary `.partial` output
+in the destination folder. The plugin gives it the requested name after
+success and removes it if the download fails. Existing files or folders are
+preserved. The plugin uses your token for the request and keeps it out of
+preferences.
 
 ## Why translation-only alignment?
 

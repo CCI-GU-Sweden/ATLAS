@@ -5,13 +5,18 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import zarr
+from ome_zarr.format import FormatV04
+from ome_zarr.io import parse_url
+from ome_zarr.reader import Reader
 from pylibCZIrw import czi
 from qtpy.QtWidgets import QApplication
 from webknossos import BoundingBox, Dataset
 
-from napari_atlas_cci import AtlasCCIWidget, _settings
+from napari_atlas_cci import AtlasCCIWidget, _settings, _webknossos_download
 from napari_atlas_cci._czi import write_czi_plane
 from napari_atlas_cci._settings import PluginSettings
+from napari_atlas_cci._webknossos_download import DownloadFormat, lookup_dataset_name
 from napari_atlas_cci.gui import DownloadDataDialog
 
 
@@ -62,13 +67,12 @@ def test_failed_tile_write_is_reported():
         )
 
 
-@pytest.mark.parametrize("compression", [None, "zstd0:ExplicitLevel=3"])
 @pytest.mark.parametrize(
     "dataset_reference",
     ["dataset-id", "https://webknossos.org/datasets/dataset-id/view"],
 )
 def test_download_round_trip_real_wk_reader_and_czi(
-    widget, tmp_path, monkeypatch, compression, dataset_reference
+    widget, tmp_path, monkeypatch, capsys, dataset_reference
 ):
     dataset = Dataset(tmp_path / "wk", voxel_size=(4, 6, 40))
     layer = dataset.add_layer(
@@ -105,7 +109,7 @@ def test_download_round_trip_real_wk_reader_and_czi(
     monkeypatch.setattr(mag, "get_buffered_slice_reader", slices)
     output = tmp_path / "download.czi"
     success, message, payload = widget._download_from_webknossos_worker(
-        "secret", dataset_reference, output, compression
+        "secret", dataset_reference, output, DownloadFormat.CZI, 3
     )
     assert success, message
     assert payload == output
@@ -128,6 +132,82 @@ def test_download_round_trip_real_wk_reader_and_czi(
         ]["Distance"]
         scales = {entry["@Id"]: float(entry["Value"]) for entry in distances}
         assert scales == pytest.approx({"X": 4e-9, "Y": 6e-9, "Z": 40e-9})
+    assert not list(tmp_path.glob("*.partial.czi"))
+    progress = [
+        line for line in capsys.readouterr().out.splitlines()
+        if line.startswith("WebKnossos CZI: wrote Z plane")
+    ]
+    assert len(progress) == 2
+    for plane, line in enumerate(progress, start=1):
+        assert f"Z plane {plane}/2" in line
+        assert line.endswith(".partial.czi")
+    [log_path] = tmp_path.glob("download-*.partial.log")
+    log = log_path.read_text(encoding="utf-8")
+    events = [
+        f"Z plane {plane}/2: {event}"
+        for plane in (1, 2)
+        for event in (
+            "WebKnossos read started",
+            "WebKnossos read finished",
+            "CZI write started",
+            "CZI write finished",
+        )
+    ]
+    assert sorted(events, key=log.index) == events
+    assert "secret" not in log
+
+
+def test_ome_zarr_round_trip_preserves_pixels_axes_calibration_and_pyramid(
+    widget, tmp_path, monkeypatch
+):
+    dataset = Dataset(tmp_path / "wk", voxel_size=(4, 6, 40), name="Aligned Color")
+    layer = dataset.add_layer(
+        "color", category="color", dtype="uint16", num_channels=2, data_format="zarr3"
+    )
+    box = BoundingBox((13, 17, 4), (259, 11, 17))
+    layer.bounding_box = box
+    mag = layer.add_mag(1, chunk_shape=(32, 32, 32), shard_shape=(32, 32, 32))
+    data = np.arange(2 * 259 * 11 * 17, dtype=np.uint16).reshape(2, 259, 11, 17)
+    mag.write(data, absolute_bounding_box=box, allow_unaligned=True)
+    monkeypatch.setattr(Dataset, "open_remote", lambda **kwargs: dataset)
+    monkeypatch.setattr("webknossos.webknossos_context", lambda **kwargs: nullcontext())
+
+    read = mag.read_cxyz
+    reads = []
+
+    def read_block(*, absolute_bounding_box):
+        reads.append(absolute_bounding_box.size.to_tuple())
+        assert len(list(tmp_path.glob("*.partial.ome.zarr"))) == 1
+        assert not output.exists()
+        return read(absolute_bounding_box=absolute_bounding_box)
+
+    monkeypatch.setattr(mag, "read_cxyz", read_block)
+    output = tmp_path / "download.ome.zarr"
+    success, message, payload = widget._download_from_webknossos_worker(
+        "secret", "id", output, DownloadFormat.OME_ZARR, 7
+    )
+    assert success, message
+    assert payload == output
+    assert sorted(reads) == [(3, 11, 1), (3, 11, 16), (256, 11, 1), (256, 11, 16)]
+    assert not list(tmp_path.glob("*.partial.ome.zarr"))
+
+    [image] = list(Reader(parse_url(str(output), fmt=FormatV04()))())
+    assert image.metadata["name"] == "Aligned Color"
+    assert image.metadata["axes"] == [
+        {"name": "c", "type": "channel"},
+        *({"name": axis, "type": "space", "unit": "nanometer"} for axis in "zyx"),
+    ]
+    assert len(image.data) == 5
+    base = data.transpose(0, 3, 2, 1)
+    for level, array in enumerate(image.data):
+        transform = image.metadata["coordinateTransformations"][level]
+        assert transform == [{"type": "scale", "scale": [1.0, 40, 6 * 2**level, 4 * 2**level]}]
+        np.testing.assert_array_equal(array.compute(), base[:, :, ::2**level, ::2**level])
+    root = zarr.open_group(output, mode="r")
+    assert root["0"].chunks == (1, 16, 11, 256)
+    for level in range(5):
+        (codec,) = root[str(level)].compressors
+        assert codec.get_config() == {"id": "zstd", "level": 7, "checksum": False}
 
 
 def test_local_export_streams_without_loading_volume(
@@ -165,7 +245,7 @@ def test_download_refuses_to_overwrite(widget, tmp_path):
     output = tmp_path / "existing.czi"
     output.write_bytes(b"preserve this")
     success, message, _ = widget._download_from_webknossos_worker(
-        "secret", "id", output, None
+        "secret", "id", output, DownloadFormat.CZI, 3
     )
     assert not success
     assert "already exists" in message
@@ -185,12 +265,61 @@ def test_download_network_error_reports_failure_without_creating_czi(
     monkeypatch.setattr(Dataset, "open_remote", fail)
     output = tmp_path / "failed.czi"
     success, message, payload = widget._download_from_webknossos_worker(
-        "secret", "id", output, None
+        "secret", "id", output, DownloadFormat.CZI, 3
     )
     assert not success
     assert "Access denied" in message
     assert payload is None
     assert not output.exists()
+
+
+@pytest.mark.parametrize("file_format", list(DownloadFormat))
+@pytest.mark.parametrize("race", [False, True])
+def test_download_cleans_partial_output_and_preserves_a_racing_destination(
+    widget, tmp_path, monkeypatch, file_format, race
+):
+    dataset = SimpleNamespace(
+        name="Aligned",
+        layers=["color"],
+        voxel_size=(4, 6, 40),
+        get_layer=lambda name: SimpleNamespace(
+            get_mag=lambda mag: SimpleNamespace(bounding_box="box")
+        ),
+    )
+    monkeypatch.setattr(Dataset, "open_remote", lambda **kwargs: dataset)
+    monkeypatch.setattr("webknossos.webknossos_context", lambda **kwargs: nullcontext())
+    output = tmp_path / f"aligned{file_format.value}"
+
+    def write(path, *args):
+        assert path.parent == output.parent
+        assert path.name.endswith(f".partial{file_format.value}")
+        if file_format is DownloadFormat.OME_ZARR:
+            (path / "partial").write_bytes(b"partial image")
+        else:
+            path.write_bytes(b"partial image")
+        if not race:
+            raise OSError("Transfer failed")
+        if file_format is DownloadFormat.OME_ZARR:
+            output.mkdir()
+        else:
+            output.write_bytes(b"competing image")
+
+    writer = "_write_wk_czi" if file_format is DownloadFormat.CZI else "_write_wk_ome_zarr"
+    monkeypatch.setattr(_webknossos_download, writer, write)
+    success, message, payload = widget._download_from_webknossos_worker(
+        "secret", "id", output, file_format, 3
+    )
+    assert not success
+    assert payload is None
+    assert not list(tmp_path.glob("*.partial*"))
+    if not race:
+        assert "Transfer failed" in message
+        assert not output.exists()
+    elif file_format is DownloadFormat.OME_ZARR:
+        assert output.is_dir()
+        assert not list(output.iterdir())
+    else:
+        assert output.read_bytes() == b"competing image"
 
 
 def test_download_failure_restores_button(widget, tmp_path, monkeypatch):
@@ -203,6 +332,7 @@ def test_download_failure_restores_button(widget, tmp_path, monkeypatch):
             "wkn_token": "token",
             "dataset_id": "id",
             "output_path": tmp_path / "failed.czi",
+            "output_format": DownloadFormat.CZI,
         }
     )
     errors = []
@@ -218,7 +348,7 @@ def test_download_failure_restores_button(widget, tmp_path, monkeypatch):
 
 
 def test_download_dialog_fields_validation_and_cancel(app, tmp_path):
-    dialog = DownloadDataDialog(location=tmp_path)
+    dialog = DownloadDataDialog(location=tmp_path, submit_lookup=lambda *args: Future())
     emitted = []
     dialog.download_requested.connect(emitted.append)
     dialog._request_download()
@@ -237,11 +367,48 @@ def test_download_dialog_fields_validation_and_cancel(app, tmp_path):
     assert emitted[0]["dataset_id"] == "dataset-id"
 
 
-@pytest.mark.parametrize(
-    "enabled,expected", [(True, "zstd0:ExplicitLevel=7"), (False, None)]
-)
+def test_lookup_uses_the_remote_display_name_instead_of_the_id(monkeypatch):
+    monkeypatch.setattr(
+        Dataset, "open_remote", lambda **kwargs: SimpleNamespace(name="Aligned / volume")
+    )
+    monkeypatch.setattr("webknossos.webknossos_context", lambda **kwargs: nullcontext())
+    assert lookup_dataset_name("token", "dataset-id") == "Aligned _ volume"
+
+
+def test_dialog_allows_editing_remote_name_before_download(app, tmp_path):
+    future = Future()
+    calls = []
+    dialog = DownloadDataDialog(
+        location=tmp_path, submit_lookup=lambda *args: calls.append(args) or future
+    )
+    emitted = []
+    dialog.download_requested.connect(emitted.append)
+    dialog.wkn_token_input.setText("token")
+    dialog.dataset_id_input.setText("dataset-id")
+    dialog._request_download()
+    assert not emitted
+    assert calls == [("token", "dataset-id")]
+    assert not dialog.download_button.isEnabled()
+
+    future.set_result("Fine-aligned dataset")
+    dialog._poll_lookup()
+    assert dialog.download_button.isEnabled()
+    assert dialog.output_name_input.text() == "Fine-aligned dataset"
+    assert dialog.values()["output_path"] == tmp_path / "Fine-aligned dataset.czi"
+    dialog.output_name_input.setText("my.volume.czi")
+    dialog.output_format_input.setCurrentIndex(1)
+    assert dialog.output_name_input.text() == "my.volume.czi"
+    assert dialog.output_extension.text() == ".ome.zarr"
+    dialog.output_name_input.setText("my.volume")
+    dialog._request_download()
+    assert emitted[0]["output_path"] == tmp_path / "my.volume.ome.zarr"
+    assert emitted[0]["output_format"] is DownloadFormat.OME_ZARR
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("file_format", list(DownloadFormat))
 def test_download_reuses_executor_compression_and_completion(
-    widget, monkeypatch, tmp_path, enabled, expected
+    widget, monkeypatch, tmp_path, enabled, file_format
 ):
     widget.settings = PluginSettings.from_dict(
         {"compression_enabled": enabled, "compression_level": 7}
@@ -253,11 +420,16 @@ def test_download_reuses_executor_compression_and_completion(
         "submit",
         lambda *args: calls.append(args) or future,
     )
-    path = tmp_path / "download.czi"
+    path = tmp_path / f"download{file_format.value}"
     widget._download_from_webknossos(
-        {"wkn_token": "token", "dataset_id": "id", "output_path": path}
+        {
+            "wkn_token": "token",
+            "dataset_id": "id",
+            "output_path": path,
+            "output_format": file_format,
+        }
     )
-    assert calls[0][-1] == expected
+    assert calls[0][-2:] == (file_format, 7)
     assert not widget.download_wkn_button.isEnabled()
     assert "Download" in widget.download_wkn_button.text()
     messages = []

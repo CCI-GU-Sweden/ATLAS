@@ -61,8 +61,9 @@ final alignment.
 Click **Final Z Alignment** after reviewing the preview to write a
 full-resolution aligned Zarr and an OME-Zarr pyramid. The OME-Zarr can be
 opened with **View**. **Export to CZI** writes a CZI file, and **Upload to
-Webknossos...** creates and uploads a dataset. WebKnossos fine alignment can
-also be downloaded as a tiled CZI using **Download from webknossos...**.
+Webknossos...** creates and uploads a dataset. Use **Download from
+webknossos...** to save the resulting fine-aligned dataset as a CZI file or an
+OME-Zarr directory.
 
 The aligned outputs and their exports use per-section intensity stretching
 based on the lower and upper percentiles in **Options...**. This changes saved
