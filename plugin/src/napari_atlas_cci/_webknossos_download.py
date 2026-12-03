@@ -175,9 +175,12 @@ def _czi_block_shape(size_xyz, bytes_per_voxel):
     byte_limit = 64 * 1024**2
     if bytes_per_voxel > byte_limit:
         raise ValueError("A single voxel exceeds the CZI download block budget.")
-    depth = min(16, planes, byte_limit // bytes_per_voxel)
+    depth = min(32, byte_limit // bytes_per_voxel)
     tile_width = tile_height = 2048
-    while min(width, tile_width) * min(height, tile_height) * depth * bytes_per_voxel > byte_limit:
+    while (
+        min(width, tile_width) * min(height, tile_height)
+        * min(planes, depth) * bytes_per_voxel > byte_limit
+    ):
         if min(width, tile_width) >= min(height, tile_height):
             tile_width //= 2
         else:
@@ -209,7 +212,8 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
             if not all(bbox.size):
                 raise ValueError("The dataset has no pixels to export.")
             read = _block_reader(layer, mag, trace)
-            for slab in bbox.chunk((bbox.size.x, bbox.size.y, depth)):
+            # Align requests to the storage grid and clip the first and last slabs.
+            for slab in bbox.chunk((bbox.size.x, bbox.size.y, depth), (1, 1, depth)):
                 z = slab.topleft.z - bbox.topleft.z
                 last = z + slab.size.z
                 for box in slab.chunk(

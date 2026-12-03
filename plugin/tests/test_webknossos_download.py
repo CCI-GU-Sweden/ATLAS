@@ -82,10 +82,10 @@ def test_download_round_trip_real_wk_reader_and_czi(
         num_channels=2,
         data_format="zarr3",
     )
-    box = BoundingBox((13, 17, 4), (2051, 7, 17))
+    box = BoundingBox((13, 17, 4), (2051, 7, 61))
     layer.bounding_box = box
     mag = layer.add_mag(1, chunk_shape=(32, 32, 32), shard_shape=(32, 32, 32))
-    data = np.arange(2 * 2051 * 7 * 17, dtype=np.uint16).reshape(2, 2051, 7, 17)
+    data = np.arange(2 * 2051 * 7 * 61, dtype=np.uint16).reshape(2, 2051, 7, 61)
     mag.write(data, absolute_bounding_box=box, allow_unaligned=True)
     opened = []
     context = []
@@ -125,7 +125,7 @@ def test_download_round_trip_real_wk_reader_and_czi(
     )
     assert success, message
     assert payload == output
-    expected_reads = [(2035, 7, 16), (16, 7, 16), (2035, 7, 1), (16, 7, 1)]
+    expected_reads = [(x, 7, depth) for depth in (28, 32, 1) for x in (2035, 16)]
     if fail_proxy:
         assert proxy_reads == expected_reads[:1]
         assert reads == expected_reads
@@ -139,7 +139,7 @@ def test_download_round_trip_real_wk_reader_and_czi(
         == dataset_reference
     )
     with czi.open_czi(str(output)) as reader:
-        for z in range(17):
+        for z in range(61):
             for channel in range(2):
                 np.testing.assert_array_equal(
                     reader.read(plane={"Z": z, "C": channel})[..., 0],
@@ -155,15 +155,16 @@ def test_download_round_trip_real_wk_reader_and_czi(
         line for line in capsys.readouterr().out.splitlines()
         if line.startswith("WebKnossos CZI: wrote Z plane")
     ]
-    assert len(progress) == 2
-    for planes, line in zip(("1–16/17", "17–17/17"), progress, strict=True):
+    plane_groups = ("1–28/61", "29–60/61", "61–61/61")
+    assert len(progress) == len(plane_groups)
+    for planes, line in zip(plane_groups, progress, strict=True):
         assert f"Z planes {planes}" in line
         assert line.endswith(".partial.czi")
     [log_path] = tmp_path.glob("download-*.partial.log")
     log = log_path.read_text(encoding="utf-8")
     events = [
         f"Z planes {planes}, XY ({x}, 0): {event}"
-        for planes in ("1–16/17", "17–17/17")
+        for planes in plane_groups
         for x in (0, 2035)
         for event in (
             "WebKnossos read started",
@@ -179,8 +180,8 @@ def test_download_round_trip_real_wk_reader_and_czi(
 
 
 def test_czi_block_budget_preserves_depth_by_reducing_xy():
-    assert _webknossos_download._czi_block_shape((4096, 4096, 77), 2) == (1024, 2048, 16)
-    assert _webknossos_download._czi_block_shape((4096, 4096, 77), 4) == (1024, 1024, 16)
+    assert _webknossos_download._czi_block_shape((4096, 4096, 77), 2) == (1024, 1024, 32)
+    assert _webknossos_download._czi_block_shape((4096, 4096, 77), 4) == (512, 1024, 32)
 
 
 def test_ome_zarr_round_trip_preserves_pixels_axes_calibration_and_pyramid(

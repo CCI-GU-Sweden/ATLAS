@@ -391,7 +391,7 @@ enter your own name. The destination folder defaults to the current project.
 
 Both formats preserve the full-resolution `color` pixels, channels, and voxel
 sizes. Both formats prefer the WebKnossos storage proxy and fall back to Zarr
-streaming if the proxy is unavailable. The CZI reads blocks of up to 16
+streaming if the proxy is unavailable. The CZI reads blocks of up to 32
 adjacent Z planes and writes them as tiles. It limits each decoded block to
 64 MiB by adjusting the XY dimensions. The OME-Zarr is a directory
 containing a chunked full-resolution array and smaller XY levels for viewing.
