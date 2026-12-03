@@ -71,8 +71,9 @@ def test_failed_tile_write_is_reported():
     "dataset_reference",
     ["dataset-id", "https://webknossos.org/datasets/dataset-id/view"],
 )
+@pytest.mark.parametrize("crop_xy", [True, False])
 def test_download_round_trip_real_wk_reader_and_czi(
-    widget, tmp_path, monkeypatch, capsys, dataset_reference
+    widget, tmp_path, monkeypatch, capsys, dataset_reference, crop_xy
 ):
     dataset = Dataset(tmp_path / "wk", voxel_size=(4, 6, 40))
     layer = dataset.add_layer(
@@ -86,6 +87,9 @@ def test_download_round_trip_real_wk_reader_and_czi(
     layer.bounding_box = box
     mag = layer.add_mag(1, chunk_shape=(32, 32, 32), shard_shape=(32, 32, 32))
     data = np.arange(2 * 2051 * 7 * 61, dtype=np.uint16).reshape(2, 2051, 7, 61)
+    data[:, :11] = 0
+    data[:, -7:] = 0
+    data[:, :, (0, 6), :] = 0
     mag.write(data, absolute_bounding_box=box, allow_unaligned=True)
     opened = []
     context = []
@@ -121,7 +125,7 @@ def test_download_round_trip_real_wk_reader_and_czi(
     )
     output = tmp_path / "download.czi"
     success, message, payload = widget._download_from_webknossos_worker(
-        "secret", dataset_reference, output, DownloadFormat.CZI, 3
+        "secret", dataset_reference, output, DownloadFormat.CZI, 3, crop_xy
     )
     assert success, message
     assert payload == output
@@ -138,13 +142,19 @@ def test_download_round_trip_real_wk_reader_and_czi(
         opened[0].get("dataset_id", opened[0].get("dataset_name_or_url"))
         == dataset_reference
     )
+    expected = data[:, 11:2044, 1:6, :] if crop_xy else data
     with czi.open_czi(str(output)) as reader:
         for z in range(61):
             for channel in range(2):
                 np.testing.assert_array_equal(
                     reader.read(plane={"Z": z, "C": channel})[..., 0],
-                    data[channel, :, :, z].T,
+                    expected[channel, :, :, z].T,
                 )
+        if crop_xy:
+            assert reader.custom_attributes_metadata == {
+                "ATLAS_WebKnossos_CropOriginX": 24,
+                "ATLAS_WebKnossos_CropOriginY": 18,
+            }
         distances = reader.metadata["ImageDocument"]["Metadata"]["Scaling"][
             "Items"
         ]["Distance"]
@@ -176,6 +186,11 @@ def test_download_round_trip_real_wk_reader_and_czi(
     assert sorted(events, key=log.index) == events
     assert "Using WebKnossos storage proxy" in log
     assert ("Storage proxy read failed" in log) == fail_proxy
+    if crop_xy:
+        assert "X [11, 2044), Y [1, 6)" in log
+        assert "kept all 61 Z planes" in log
+    else:
+        assert "XY crop disabled. Saved the full volume." in log
     assert "secret" not in log
 
 
@@ -360,6 +375,7 @@ def test_download_failure_restores_button(widget, tmp_path, monkeypatch):
             "dataset_id": "id",
             "output_path": tmp_path / "failed.czi",
             "output_format": DownloadFormat.CZI,
+            "crop_xy": True,
         }
     )
     errors = []
@@ -422,6 +438,10 @@ def test_dialog_allows_editing_remote_name_before_download(app, tmp_path):
     assert dialog.download_button.isEnabled()
     assert dialog.output_name_input.text() == "Fine-aligned dataset"
     assert dialog.values()["output_path"] == tmp_path / "Fine-aligned dataset.czi"
+    assert dialog.values()["crop_xy"] is True
+    dialog.crop_xy_checkbox.setChecked(False)
+    assert dialog.values()["crop_xy"] is False
+    dialog.crop_xy_checkbox.setChecked(True)
     dialog.output_name_input.setText("my.volume.czi")
     dialog.output_format_input.setCurrentIndex(1)
     assert dialog.output_name_input.text() == "my.volume.czi"
@@ -430,6 +450,8 @@ def test_dialog_allows_editing_remote_name_before_download(app, tmp_path):
     dialog._request_download()
     assert emitted[0]["output_path"] == tmp_path / "my.volume.ome.zarr"
     assert emitted[0]["output_format"] is DownloadFormat.OME_ZARR
+    assert emitted[0]["crop_xy"] is False
+    assert not dialog.crop_xy_checkbox.isEnabled()
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -454,9 +476,10 @@ def test_download_reuses_executor_compression_and_completion(
             "dataset_id": "id",
             "output_path": path,
             "output_format": file_format,
+            "crop_xy": file_format is DownloadFormat.CZI,
         }
     )
-    assert calls[0][-2:] == (file_format, 7)
+    assert calls[0][-3:] == (file_format, 7, file_format is DownloadFormat.CZI)
     assert not widget.download_wkn_button.isEnabled()
     assert "Download" in widget.download_wkn_button.text()
     messages = []

@@ -395,8 +395,11 @@ streaming if the proxy is unavailable. The CZI reads blocks of up to 32
 adjacent Z planes and writes them as tiles. It limits each decoded block to
 64 MiB by adjusting the XY dimensions. The OME-Zarr is a directory
 containing a chunked full-resolution array and smaller XY levels for viewing.
-Both formats rebase the source bounding box to start at zero and use lossless
-Zstandard at the compression level in **Options...**.
+Both formats save the image at a zero-based origin and use lossless
+Zstandard at the compression level in **Options...**. For CZI, **Trim
+zero-valued XY borders** is checked by default. It applies one crop across
+all planes and channels and records the crop origin in WebKnossos coordinates.
+Uncheck it to save the full XY area.
 
 The download runs in the background and writes a temporary `.partial` output
 in the destination folder. The plugin gives it the requested name after

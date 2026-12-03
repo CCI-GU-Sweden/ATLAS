@@ -1,6 +1,7 @@
 """Shared streaming CZI writer for local exports and remote downloads."""
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -61,6 +62,7 @@ def write_czi_regions(
     exist_ok=False,
     *,
     log_channels=False,
+    custom_attributes=None,
 ):
     """Write (Z, channel, XY origin, YX image) regions as CZI tiles."""
     from pylibCZIrw import czi
@@ -83,4 +85,45 @@ def write_czi_regions(
             scale_x=voxel_size_m[0],
             scale_y=voxel_size_m[1],
             scale_z=voxel_size_m[2],
+            custom_attributes=custom_attributes,
         )
+
+
+def crop_czi_xy(
+    path: Path, roi, z_count, channel_names, voxel_size_m, compression_options,
+    document_name, source_xy,
+):
+    """Replace a staged CZI with its XY crop, reading one tile at a time."""
+    from pylibCZIrw import czi
+
+    x0, y0, width, height = roi
+    tile_size = 1024
+    with TemporaryDirectory(prefix="czi-crop-", dir=path.parent) as temp_dir:
+        cropped = Path(temp_dir) / path.name
+        with czi.open_czi(str(path)) as reader:
+
+            def regions():
+                for z in range(z_count):
+                    for channel in channel_names:
+                        for y in range(0, height, tile_size):
+                            for x in range(0, width, tile_size):
+                                tile = reader.read(
+                                    roi=(
+                                        x0 + x, y0 + y,
+                                        min(tile_size, width - x),
+                                        min(tile_size, height - y),
+                                    ),
+                                    plane={"Z": z, "C": channel},
+                                )
+                                yield z, channel, (x, y), tile[..., 0]
+                                del tile
+
+            write_czi_regions(
+                cropped, regions(), voxel_size_m, compression_options, channel_names,
+                document_name=document_name,
+                custom_attributes={
+                    "ATLAS_WebKnossos_CropOriginX": source_xy[0] + x0,
+                    "ATLAS_WebKnossos_CropOriginY": source_xy[1] + y0,
+                },
+            )
+        cropped.replace(path)

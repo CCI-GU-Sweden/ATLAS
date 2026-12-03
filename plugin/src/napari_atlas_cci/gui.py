@@ -302,11 +302,15 @@ class DownloadDataDialog(QDialog):
         name_row = QHBoxLayout()
         name_row.addWidget(self.output_name_input)
         self.output_extension = QLabel(DownloadFormat.CZI.value)
-        self.output_format_input.currentIndexChanged.connect(
-            lambda: self.output_extension.setText(self.output_format_input.currentData().value)
-        )
+        self.output_format_input.currentIndexChanged.connect(self._update_output_format)
         name_row.addWidget(self.output_extension)
         form.addRow("Output name:", name_row)
+        self.crop_xy_checkbox = QCheckBox("Trim zero-valued XY borders")
+        self.crop_xy_checkbox.setChecked(True)
+        self.crop_xy_checkbox.setToolTip(
+            "Apply the same XY crop to all planes and channels. CZI only."
+        )
+        form.addRow("", self.crop_xy_checkbox)
         self.location_input = QLineEdit(str(location or Path.cwd()))
         row = QHBoxLayout()
         row.addWidget(self.location_input)
@@ -341,6 +345,11 @@ class DownloadDataDialog(QDialog):
         if folder:
             self.location_input.setText(folder)
 
+    def _update_output_format(self):
+        file_format = self.output_format_input.currentData()
+        self.output_extension.setText(file_format.value)
+        self.crop_xy_checkbox.setEnabled(file_format is DownloadFormat.CZI)
+
     def _credentials(self):
         token = self.wkn_token_input.text().strip()
         dataset_id = self.dataset_id_input.text().strip()
@@ -366,6 +375,7 @@ class DownloadDataDialog(QDialog):
             "dataset_id": dataset_id,
             "output_path": path,
             "output_format": file_format,
+            "crop_xy": file_format is DownloadFormat.CZI and self.crop_xy_checkbox.isChecked(),
         }
 
     def _show_validation_error(self, message):

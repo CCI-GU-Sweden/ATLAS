@@ -188,17 +188,26 @@ def _czi_block_shape(size_xyz, bytes_per_voxel):
     return tile_width, tile_height, depth
 
 
-def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_level):
-    from numpy import dtype
+def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_level, crop_xy):
+    import numpy as np
     from webknossos import BoundingBox
 
-    from ._czi import write_czi_regions
+    from ._czi import crop_czi_xy, write_czi_regions
 
     bounds = mag.bounding_box
     bbox = BoundingBox(bounds.topleft_xyz, bounds.size_xyz)
     total_planes = bbox.size.z
-    bytes_per_voxel = dtype(layer.dtype).itemsize * layer.num_channels
+    bytes_per_voxel = np.dtype(layer.dtype).itemsize * layer.num_channels
     tile_width, tile_height, depth = _czi_block_shape(bbox.size, bytes_per_voxel)
+    if crop_xy:
+        nonzero_x = np.zeros(bbox.size.x, dtype=bool)
+        nonzero_y = np.zeros(bbox.size.y, dtype=bool)
+    voxel_size_m = tuple(v * 1e-9 for v in voxel_size_nm)
+    compression_options = f"zstd0:ExplicitLevel={compression_level}"
+    channel_names = {
+        c: "color" if layer.num_channels == 1 else f"color {c}"
+        for c in range(layer.num_channels)
+    }
 
     log_path = path.with_suffix(".log")
     print(f"WebKnossos CZI timing log: {log_path}", flush=True)
@@ -232,6 +241,11 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
                     expected = (layer.num_channels, *box.size.to_tuple())
                     if pixels.shape != expected:
                         raise ValueError(f"Expected CXYZ block {expected}, got {pixels.shape}.")
+                    # Project across all channels and Z planes, keeping only
+                    # one flag per X or Y coordinate for the entire download.
+                    if crop_xy:
+                        nonzero_x[x:x + box.size.x] |= pixels.any(axis=(0, 2, 3))
+                        nonzero_y[y:y + box.size.y] |= pixels.any(axis=(0, 1, 3))
                     trace(f"{block}: CZI write started")
                     start = perf_counter()
                     for plane in range(box.size.z):
@@ -253,12 +267,9 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
             write_czi_regions(
                 path,
                 regions(),
-                tuple(v * 1e-9 for v in voxel_size_nm),
-                f"zstd0:ExplicitLevel={compression_level}",
-                {
-                    c: "color" if layer.num_channels == 1 else f"color {c}"
-                    for c in range(layer.num_channels)
-                },
+                voxel_size_m,
+                compression_options,
+                channel_names,
                 document_name=dataset_name,
                 exist_ok=True,
             )
@@ -267,6 +278,42 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
             trace(f"CZI staging failed ({type(exc).__name__})")
             raise
         trace("CZI writer closed successfully")
+        if not crop_xy:
+            trace("XY crop disabled. Saved the full volume.")
+            return
+        x_indices = np.flatnonzero(nonzero_x)
+        y_indices = np.flatnonzero(nonzero_y)
+        if not x_indices.size:
+            report = "The volume is all zero. Saved the full volume."
+        else:
+            x0, x1 = int(x_indices[0]), int(x_indices[-1]) + 1
+            y0, y1 = int(y_indices[0]), int(y_indices[-1]) + 1
+            width, height = x1 - x0, y1 - y0
+            report = f"Nonzero XY ROI (zero-based, end exclusive): X [{x0}, {x1}), Y [{y0}, {y1})."
+            if (width, height) != (bbox.size.x, bbox.size.y):
+                trace(report)
+                action = f"Cropping local CZI to {width} × {height} × {total_planes} XYZ"
+                trace(action)
+                print(f"WebKnossos CZI: {action}", flush=True)
+                start = perf_counter()
+                try:
+                    crop_czi_xy(
+                        path, (x0, y0, width, height), total_planes, channel_names,
+                        voxel_size_m, compression_options, dataset_name,
+                        (int(bbox.topleft.x), int(bbox.topleft.y)),
+                    )
+                except Exception as exc:
+                    trace(f"CZI crop failed ({type(exc).__name__})")
+                    raise
+                removed = 1 - width * height / (bbox.size.x * bbox.size.y)
+                report = (
+                    f"CZI crop finished in {perf_counter() - start:.2f} s. "
+                    f"Removed {removed:.1%} of the XY area and kept all {total_planes} Z planes."
+                )
+            else:
+                report += " The ROI covers the full XY area."
+        trace(report)
+        print(f"WebKnossos CZI: {report}", flush=True)
 
 
 def _add_pyramid_level(source, target, step_y: int, step_x: int) -> None:
@@ -366,12 +413,13 @@ def download_webknossos(
     destination: Path,
     file_format: DownloadFormat,
     compression_level: int,
+    *,
+    crop_xy: bool = True,
 ) -> None:
     if os.path.lexists(destination):
         raise FileExistsError(f"Output already exists: {destination}")
     if destination.name != output_filename(destination.name, file_format):
         raise ValueError(f"The output name must end in {file_format.value}.")
-    writer = _write_wk_czi if file_format is DownloadFormat.CZI else _write_wk_ome_zarr
     with open_webknossos_dataset(token, reference) as dataset:
         if "color" not in dataset.layers:
             raise ValueError(f"Dataset has no color layer. Available layers: {list(dataset.layers)}")
@@ -381,4 +429,7 @@ def download_webknossos(
         voxel_size_nm = tuple(float(v) for v in dataset.voxel_size)
         print(f"Downloading {name} from bounding box {mag.bounding_box} to {destination}")
         with _stage_download(destination, file_format) as temporary:
-            writer(temporary, mag, layer, name, voxel_size_nm, compression_level)
+            if file_format is DownloadFormat.CZI:
+                _write_wk_czi(temporary, mag, layer, name, voxel_size_nm, compression_level, crop_xy)
+            else:
+                _write_wk_ome_zarr(temporary, mag, layer, name, voxel_size_nm, compression_level)

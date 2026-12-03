@@ -2476,6 +2476,7 @@ class AtlasCCIWidget(QWidget):
             Path(values["output_path"]),
             values["output_format"],
             self.settings.compression_level,
+            values["crop_xy"],
         )
         self._set_export_buttons_busy()
 
@@ -2486,13 +2487,15 @@ class AtlasCCIWidget(QWidget):
         output_path: Path,
         file_format: DownloadFormat,
         compression_level: int,
+        crop_xy: bool = True,
     ) -> tuple[bool, str, Path | None]:
         import time
 
         total_start = time.perf_counter()
         try:
             download_webknossos(
-                token, dataset_id, output_path, file_format, compression_level
+                token, dataset_id, output_path, file_format, compression_level,
+                crop_xy=crop_xy,
             )
         except Exception as exc:
             return False, f"Failed to download WebKnossos dataset: {exc}", None
