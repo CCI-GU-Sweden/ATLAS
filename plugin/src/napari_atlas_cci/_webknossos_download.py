@@ -204,6 +204,12 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
         nonzero_y = np.zeros(bbox.size.y, dtype=bool)
     voxel_size_m = tuple(v * 1e-9 for v in voxel_size_nm)
     compression_options = f"zstd0:ExplicitLevel={compression_level}"
+    custom_attributes = {
+        "ATLAS_Source": "WebKnossos",
+        "Microscope": "WebKnossos",
+        "AcquisitionDate": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "ATLAS_AcquisitionDateSource": "download time",
+    }
     channel_names = {
         c: "color" if layer.num_channels == 1 else f"color {c}"
         for c in range(layer.num_channels)
@@ -272,6 +278,7 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
                 channel_names,
                 document_name=dataset_name,
                 exist_ok=True,
+                custom_attributes=custom_attributes,
             )
         except Exception as exc:
             # WebKnossos error messages may contain request URLs.
@@ -301,6 +308,7 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
                         path, (x0, y0, width, height), total_planes, channel_names,
                         voxel_size_m, compression_options, dataset_name,
                         (int(bbox.topleft.x), int(bbox.topleft.y)),
+                        custom_attributes=custom_attributes,
                     )
                 except Exception as exc:
                     trace(f"CZI crop failed ({type(exc).__name__})")

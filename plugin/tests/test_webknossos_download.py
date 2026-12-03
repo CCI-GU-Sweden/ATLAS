@@ -150,8 +150,15 @@ def test_download_round_trip_real_wk_reader_and_czi(
                     reader.read(plane={"Z": z, "C": channel})[..., 0],
                     expected[channel, :, :, z].T,
                 )
+        attributes = reader.custom_attributes_metadata
+        assert attributes["ATLAS_Source"] == "WebKnossos"
+        assert attributes["Microscope"] == "WebKnossos"
+        assert attributes["AcquisitionDate"]
+        assert attributes["ATLAS_AcquisitionDateSource"] == "download time"
         if crop_xy:
-            assert reader.custom_attributes_metadata == {
+            assert {key: attributes[key] for key in (
+                "ATLAS_WebKnossos_CropOriginX", "ATLAS_WebKnossos_CropOriginY"
+            )} == {
                 "ATLAS_WebKnossos_CropOriginX": 24,
                 "ATLAS_WebKnossos_CropOriginY": 18,
             }

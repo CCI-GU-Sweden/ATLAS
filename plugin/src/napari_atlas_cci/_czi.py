@@ -91,7 +91,7 @@ def write_czi_regions(
 
 def crop_czi_xy(
     path: Path, roi, z_count, channel_names, voxel_size_m, compression_options,
-    document_name, source_xy,
+    document_name, source_xy, *, custom_attributes=None,
 ):
     """Replace a staged CZI with its XY crop, reading one tile at a time."""
     from pylibCZIrw import czi
@@ -122,6 +122,7 @@ def crop_czi_xy(
                 cropped, regions(), voxel_size_m, compression_options, channel_names,
                 document_name=document_name,
                 custom_attributes={
+                    **(custom_attributes or {}),
                     "ATLAS_WebKnossos_CropOriginX": source_xy[0] + x0,
                     "ATLAS_WebKnossos_CropOriginY": source_xy[1] + y0,
                 },
