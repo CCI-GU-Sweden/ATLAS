@@ -169,6 +169,22 @@ def _block_reader(layer, streaming_mag, trace):
     return read
 
 
+def _czi_block_shape(size_xyz, bytes_per_voxel):
+    """Prefer deeper reads while limiting each decoded CXYZ block to 64 MiB."""
+    width, height, planes = size_xyz
+    byte_limit = 64 * 1024**2
+    if bytes_per_voxel > byte_limit:
+        raise ValueError("A single voxel exceeds the CZI download block budget.")
+    depth = min(16, planes, byte_limit // bytes_per_voxel)
+    tile_width = tile_height = 2048
+    while min(width, tile_width) * min(height, tile_height) * depth * bytes_per_voxel > byte_limit:
+        if min(width, tile_width) >= min(height, tile_height):
+            tile_width //= 2
+        else:
+            tile_height //= 2
+    return tile_width, tile_height, depth
+
+
 def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_level):
     from numpy import dtype
     from webknossos import BoundingBox
@@ -178,11 +194,8 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
     bounds = mag.bounding_box
     bbox = BoundingBox(bounds.topleft_xyz, bounds.size_xyz)
     total_planes = bbox.size.z
-    depth = min(4, total_planes)
-    side = 2048
     bytes_per_voxel = dtype(layer.dtype).itemsize * layer.num_channels
-    while side > 1 and side * side * depth * bytes_per_voxel > 64 * 1024**2:
-        side //= 2
+    tile_width, tile_height, depth = _czi_block_shape(bbox.size, bytes_per_voxel)
 
     log_path = path.with_suffix(".log")
     print(f"WebKnossos CZI timing log: {log_path}", flush=True)
@@ -199,7 +212,9 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
             for slab in bbox.chunk((bbox.size.x, bbox.size.y, depth)):
                 z = slab.topleft.z - bbox.topleft.z
                 last = z + slab.size.z
-                for box in slab.chunk((side, side, depth), (side, side, 1)):
+                for box in slab.chunk(
+                    (tile_width, tile_height, depth), (tile_width, tile_height, 1)
+                ):
                     x = box.topleft.x - bbox.topleft.x
                     y = box.topleft.y - bbox.topleft.y
                     block = f"Z planes {z + 1}–{last}/{total_planes}, XY ({x}, {y})"
@@ -227,7 +242,8 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
 
         trace(
             f"CZI staging started: {path.name}, {total_planes} Z planes, "
-            f"Zstd level {compression_level}"
+            f"Zstd level {compression_level}, "
+            f"block {tile_width} × {tile_height} × {depth} XYZ"
         )
         try:
             write_czi_regions(
