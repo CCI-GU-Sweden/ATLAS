@@ -390,10 +390,12 @@ fill the editable output name with the remote dataset's name. You can also
 enter your own name. The destination folder defaults to the current project.
 
 Both formats preserve the full-resolution `color` pixels, channels, and voxel
-sizes. The CZI is written one Z plane at a time as tiles. The OME-Zarr is a
-directory containing a chunked full-resolution array and smaller XY levels
-for viewing. Both formats rebase the source bounding box to start at zero and
-use lossless Zstandard at the compression level in **Options...**.
+sizes. Both formats prefer the WebKnossos storage proxy and fall back to Zarr
+streaming if the proxy is unavailable. The CZI reads blocks of up to four
+adjacent Z planes and writes them as tiles. The OME-Zarr is a directory
+containing a chunked full-resolution array and smaller XY levels for viewing.
+Both formats rebase the source bounding box to start at zero and use lossless
+Zstandard at the compression level in **Options...**.
 
 The download runs in the background and writes a temporary `.partial` output
 in the destination folder. The plugin gives it the requested name after

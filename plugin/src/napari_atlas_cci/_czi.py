@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 
-def write_czi_plane(writer, image_yx, z_index, channel=0, tile_size=1024):
+def write_czi_plane(writer, image_yx, z_index, channel=0, tile_size=1024, *, origin=(0, 0)):
     image_yx = np.asarray(image_yx)
     if image_yx.ndim != 2:
         raise ValueError(f"Expected a YX plane, got shape {image_yx.shape}.")
@@ -20,16 +20,17 @@ def write_czi_plane(writer, image_yx, z_index, channel=0, tile_size=1024):
                 image_yx[y : y + tile_size, x : x + tile_size, None]
             )
             # pylibCZIrw expects Y, X, channels, including singleton channels.
+            location = (origin[0] + x, origin[1] + y)
             if (
                 writer.write(
                     data=tile,
-                    location=(x, y),
+                    location=location,
                     plane={"Z": z_index, "C": channel},
                 )
                 is False
             ):
                 raise OSError(
-                    f"CZI write failed at Z={z_index}, C={channel}, X={x}, Y={y}."
+                    f"CZI write failed at Z={z_index}, C={channel}, XY={location}."
                 )
 
 
@@ -41,18 +42,35 @@ def write_czi_volume(
     channel_names,
     document_name=None,
     exist_ok=False,
-    *,
-    log_channels=True,
 ):
     """Consume (Z, channel, YX plane) tuples without materializing the volume."""
+    write_czi_regions(
+        path, ((z, channel, (0, 0), image) for z, channel, image in planes),
+        voxel_size_m, compression_options, channel_names, document_name,
+        exist_ok, log_channels=True,
+    )
+
+
+def write_czi_regions(
+    path: Path,
+    regions,
+    voxel_size_m,
+    compression_options,
+    channel_names,
+    document_name=None,
+    exist_ok=False,
+    *,
+    log_channels=False,
+):
+    """Write (Z, channel, XY origin, YX image) regions as CZI tiles."""
     from pylibCZIrw import czi
 
     with czi.create_czi(
         path, exist_ok=exist_ok, compression_options=compression_options
     ) as writer:
         count = 0
-        for z, channel, image_yx in planes:
-            write_czi_plane(writer, image_yx, z, channel)
+        for z, channel, origin, image_yx in regions:
+            write_czi_plane(writer, image_yx, z, channel, origin=origin)
             del image_yx  # Release this view before requesting the next plane.
             count += 1
             if log_channels:

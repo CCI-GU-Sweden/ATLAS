@@ -82,10 +82,10 @@ def test_download_round_trip_real_wk_reader_and_czi(
         num_channels=2,
         data_format="zarr3",
     )
-    box = BoundingBox((13, 17, 4), (1031, 7, 2))
+    box = BoundingBox((13, 17, 4), (2051, 7, 5))
     layer.bounding_box = box
     mag = layer.add_mag(1, chunk_shape=(32, 32, 32), shard_shape=(32, 32, 32))
-    data = np.arange(2 * 1031 * 7 * 2, dtype=np.uint16).reshape(2, 1031, 7, 2)
+    data = np.arange(2 * 2051 * 7 * 5, dtype=np.uint16).reshape(2, 2051, 7, 5)
     mag.write(data, absolute_bounding_box=box, allow_unaligned=True)
     opened = []
     context = []
@@ -99,21 +99,39 @@ def test_download_round_trip_real_wk_reader_and_czi(
         "webknossos.webknossos_context",
         lambda **kwargs: context.append(kwargs) or nullcontext(),
     )
-    original = mag.get_buffered_slice_reader
+    original = mag.read_cxyz
     reads = []
+    proxy_reads = []
+    fail_proxy = dataset_reference.startswith("https://")
 
-    def slices(**kwargs):
-        reads.append(kwargs)
-        return original(**kwargs)
+    def read_stream(*, absolute_bounding_box):
+        reads.append(absolute_bounding_box.size.to_tuple())
+        return original(absolute_bounding_box=absolute_bounding_box)
 
-    monkeypatch.setattr(mag, "get_buffered_slice_reader", slices)
+    def read_proxy(*, absolute_bounding_box):
+        proxy_reads.append(absolute_bounding_box.size.to_tuple())
+        if fail_proxy:
+            raise OSError("Proxy read unavailable")
+        return original(absolute_bounding_box=absolute_bounding_box)
+
+    monkeypatch.setattr(mag, "read_cxyz", read_stream)
+    proxy_mag = SimpleNamespace(read_cxyz=read_proxy)
+    monkeypatch.setattr(
+        layer, "get_mag", lambda index, **kwargs: proxy_mag if kwargs else mag,
+    )
     output = tmp_path / "download.czi"
     success, message, payload = widget._download_from_webknossos_worker(
         "secret", dataset_reference, output, DownloadFormat.CZI, 3
     )
     assert success, message
     assert payload == output
-    assert reads == [{"buffer_size": 1, "dimension": "z"}]
+    expected_reads = [(2035, 7, 4), (16, 7, 4), (2035, 7, 1), (16, 7, 1)]
+    if fail_proxy:
+        assert proxy_reads == expected_reads[:1]
+        assert reads == expected_reads
+    else:
+        assert proxy_reads == expected_reads
+        assert not reads
     assert context == [{"token": "secret", "url": "https://webknossos.org"}]
     assert opened[0]["read_only"] is True
     assert (
@@ -121,7 +139,7 @@ def test_download_round_trip_real_wk_reader_and_czi(
         == dataset_reference
     )
     with czi.open_czi(str(output)) as reader:
-        for z in range(2):
+        for z in range(5):
             for channel in range(2):
                 np.testing.assert_array_equal(
                     reader.read(plane={"Z": z, "C": channel})[..., 0],
@@ -138,14 +156,15 @@ def test_download_round_trip_real_wk_reader_and_czi(
         if line.startswith("WebKnossos CZI: wrote Z plane")
     ]
     assert len(progress) == 2
-    for plane, line in enumerate(progress, start=1):
-        assert f"Z plane {plane}/2" in line
+    for planes, line in zip(("1–4/5", "5–5/5"), progress, strict=True):
+        assert f"Z planes {planes}" in line
         assert line.endswith(".partial.czi")
     [log_path] = tmp_path.glob("download-*.partial.log")
     log = log_path.read_text(encoding="utf-8")
     events = [
-        f"Z plane {plane}/2: {event}"
-        for plane in (1, 2)
+        f"Z planes {planes}, XY ({x}, 0): {event}"
+        for planes in ("1–4/5", "5–5/5")
+        for x in (0, 2035)
         for event in (
             "WebKnossos read started",
             "WebKnossos read finished",
@@ -154,6 +173,8 @@ def test_download_round_trip_real_wk_reader_and_czi(
         )
     ]
     assert sorted(events, key=log.index) == events
+    assert "Using WebKnossos storage proxy" in log
+    assert ("Storage proxy read failed" in log) == fail_proxy
     assert "secret" not in log
 
 

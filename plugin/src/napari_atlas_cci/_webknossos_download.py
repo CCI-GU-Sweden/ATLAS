@@ -144,10 +144,46 @@ def _stage_download(destination: Path, file_format: DownloadFormat):
             temporary.unlink(missing_ok=True)
 
 
-def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_level):
-    from ._czi import write_czi_volume
+def _block_reader(layer, streaming_mag, trace):
+    """Prefer stored chunks via the proxy and fall back once to Zarr streaming."""
+    from webknossos import RemoteAccessMode
 
-    total_planes = mag.bounding_box.size_xyz.z
+    try:
+        mag = layer.get_mag(1, access_mode=RemoteAccessMode.PROXY_PATH)
+    except Exception as exc:
+        trace(f"Storage proxy unavailable ({type(exc).__name__}); using Zarr streaming")
+        mag = streaming_mag
+    else:
+        trace("Using WebKnossos storage proxy")
+
+    def read(box):
+        nonlocal mag
+        if mag is not streaming_mag:
+            try:
+                return mag.read_cxyz(absolute_bounding_box=box)
+            except Exception as exc:
+                trace(f"Storage proxy read failed ({type(exc).__name__}); using Zarr streaming")
+                mag = streaming_mag
+        return mag.read_cxyz(absolute_bounding_box=box)
+
+    return read
+
+
+def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_level):
+    from numpy import dtype
+    from webknossos import BoundingBox
+
+    from ._czi import write_czi_regions
+
+    bounds = mag.bounding_box
+    bbox = BoundingBox(bounds.topleft_xyz, bounds.size_xyz)
+    total_planes = bbox.size.z
+    depth = min(4, total_planes)
+    side = 2048
+    bytes_per_voxel = dtype(layer.dtype).itemsize * layer.num_channels
+    while side > 1 and side * side * depth * bytes_per_voxel > 64 * 1024**2:
+        side //= 2
+
     log_path = path.with_suffix(".log")
     print(f"WebKnossos CZI timing log: {log_path}", flush=True)
     with log_path.open("x", encoding="utf-8", buffering=1) as log:
@@ -156,41 +192,47 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
             timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
             print(f"{timestamp} {message}", file=log)
 
-        def planes():
-            with mag.get_buffered_slice_reader(buffer_size=1, dimension="z") as reader:
-                for z in range(total_planes):
-                    plane = f"Z plane {z + 1}/{total_planes}"
-                    trace(f"{plane}: WebKnossos read started")
+        def regions():
+            if not all(bbox.size):
+                raise ValueError("The dataset has no pixels to export.")
+            read = _block_reader(layer, mag, trace)
+            for slab in bbox.chunk((bbox.size.x, bbox.size.y, depth)):
+                z = slab.topleft.z - bbox.topleft.z
+                last = z + slab.size.z
+                for box in slab.chunk((side, side, depth), (side, side, 1)):
+                    x = box.topleft.x - bbox.topleft.x
+                    y = box.topleft.y - bbox.topleft.y
+                    block = f"Z planes {z + 1}–{last}/{total_planes}, XY ({x}, {y})"
+                    trace(f"{block}: WebKnossos read started")
                     start = perf_counter()
-                    try:
-                        data_cxy = next(reader)
-                    except StopIteration:
-                        raise ValueError(
-                            f"WebKnossos returned fewer than {total_planes} Z planes."
-                        ) from None
+                    pixels = read(box)
                     trace(
-                        f"{plane}: WebKnossos read finished in {perf_counter() - start:.2f} s "
-                        f"({data_cxy.nbytes} bytes)"
+                        f"{block}: WebKnossos read finished in {perf_counter() - start:.2f} s "
+                        f"({pixels.nbytes} bytes)"
                     )
-                    if data_cxy.ndim != 3:
-                        raise ValueError(f"Expected CXY slices, got shape {data_cxy.shape}.")
-                    trace(f"{plane}: CZI write started")
+                    expected = (layer.num_channels, *box.size.to_tuple())
+                    if pixels.shape != expected:
+                        raise ValueError(f"Expected CXYZ block {expected}, got {pixels.shape}.")
+                    trace(f"{block}: CZI write started")
                     start = perf_counter()
-                    for channel in range(data_cxy.shape[0]):
-                        yield z, channel, data_cxy[channel].T
-                    del data_cxy
-                    # The writer has consumed all channel tiles before resuming here.
-                    trace(f"{plane}: CZI write finished in {perf_counter() - start:.2f} s")
-                    print(f"WebKnossos CZI: wrote {plane} to {path.name}", flush=True)
+                    for plane in range(box.size.z):
+                        for channel in range(layer.num_channels):
+                            yield z + plane, channel, (x, y), pixels[channel, :, :, plane].T
+                    del pixels
+                    trace(f"{block}: CZI write finished in {perf_counter() - start:.2f} s")
+                print(
+                    f"WebKnossos CZI: wrote Z planes {z + 1}–{last}/{total_planes} to {path.name}",
+                    flush=True,
+                )
 
         trace(
             f"CZI staging started: {path.name}, {total_planes} Z planes, "
             f"Zstd level {compression_level}"
         )
         try:
-            write_czi_volume(
+            write_czi_regions(
                 path,
-                planes(),
+                regions(),
                 tuple(v * 1e-9 for v in voxel_size_nm),
                 f"zstd0:ExplicitLevel={compression_level}",
                 {
@@ -199,7 +241,6 @@ def _write_wk_czi(path, mag, layer, dataset_name, voxel_size_nm, compression_lev
                 },
                 document_name=dataset_name,
                 exist_ok=True,
-                log_channels=False,
             )
         except Exception as exc:
             # WebKnossos error messages may contain request URLs.
@@ -254,10 +295,11 @@ def _write_wk_ome_zarr(path, mag, layer, dataset_name, voxel_size_nm, compressio
         )
 
     level = create_level(0, shape)
+    read = _block_reader(layer, mag, lambda message: print(f"WebKnossos: {message}", flush=True))
     for box in bbox.chunk(level.chunks[:0:-1]):
         x, y, z = (box.topleft - bbox.topleft).to_tuple()
         width, height, depth = box.size.to_tuple()
-        pixels = mag.read_cxyz(absolute_bounding_box=box)
+        pixels = read(box)
         level[:, z:z + depth, y:y + height, x:x + width] = pixels.transpose(0, 3, 2, 1)
         del pixels
 
